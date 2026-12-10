@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- hoja blanca -->
+    <path android:fillColor="#FFFFFF" android:pathData="M30,28 h48 a4,4 0 0 1 4,4 v44 a4,4 0 0 1 -4,4 h-48 a4,4 0 0 1 -4,-4 v-44 a4,4 0 0 1 4,-4 z"/>
+    <!-- curva Bézier naranja con sus manillas -->
+    <path android:strokeColor="#F57C1F" android:strokeWidth="4" android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M34,70 C40,40 66,72 74,38"/>
+    <path android:strokeColor="#2F7BE0" android:strokeWidth="1.6" android:fillColor="#00000000" android:pathData="M34,70 L40,40 M74,38 L66,72"/>
+    <path android:fillColor="#2F7BE0" android:pathData="M40,40 m-2.6,0 a2.6,2.6 0 1 0 5.2,0 a2.6,2.6 0 1 0 -5.2,0"/>
+    <path android:fillColor="#2F7BE0" android:pathData="M66,72 m-2.6,0 a2.6,2.6 0 1 0 5.2,0 a2.6,2.6 0 1 0 -5.2,0"/>
+    <path android:fillColor="#FFFFFF" android:strokeColor="#263238" android:strokeWidth="1.6" android:pathData="M31,67 h6 v6 h-6 z"/>
+    <path android:fillColor="#FFFFFF" android:strokeColor="#263238" android:strokeWidth="1.6" android:pathData="M71,35 h6 v6 h-6 z"/>
+</vector>

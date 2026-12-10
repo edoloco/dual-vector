@@ -1,0 +1,1973 @@
+package cl.dualvector;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.DashPathEffect;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Path;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.PointerIcon;
+import android.view.View;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+
+/**
+ * La mesa de trabajo (escenario): donde se dibuja, se selecciona y se mueve.
+ * Va en el extendido (o abajo en modo solo). Un dedo usa la herramienta; dos dedos mueven y hacen zoom.
+ */
+public final class StageView extends View {
+
+    public interface Host {
+        MDoc doc();
+        State st();
+        /** Aplica la orden en el documento y la reenvía al otro teléfono. */
+        void submit(JSONObject op);
+        /** Cuentagotas: colores tomados de una forma. */
+        void picked(int stroke, int fill, float width);
+        /** Cambió la selección; inst = la instancia de símbolo si es lo único elegido. */
+        /** first: el primero de lo elegido (para mostrar sus efectos), o null. */
+        void selChanged(int n, MDoc.Shape inst, MDoc.Shape first);
+        /** Doble toque en una instancia: editar su símbolo en el lugar. */
+        void enterSymbol(int layer, int frame, int index);
+        void exitSymbol();
+        int shownFrame();
+        boolean playing();
+        String status();
+        void menu();
+        /** Clic derecho del mouse (o botón del lápiz): menú de contexto en ese punto de la pantalla. */
+        void context(float x, float y);
+        /** El puntero (mouse o lápiz sin tocar) pasa por este punto del documento. */
+        void hover(float x, float y);
+        /** Cuadrícula: tamaño en px del documento (0 = sin cuadrícula) y si los puntos se pegan a ella. */
+        int grid();
+        boolean snap();
+        /** Reglas en los bordes de la mesa. */
+        boolean rulers();
+        /** Barra espaciadora presionada (teclado): arrastrar mueve la vista, como la mano. */
+        boolean spaceHeld();
+    }
+
+    private final Host host;
+    private final float dp;
+
+    // vista: punto del documento → pantalla = p * s + t
+    private float s = 1, tx, ty;
+    private boolean fitted;
+
+    private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stageP = new Paint();
+    private final Paint shadowP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint chipP = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint textP = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    public StageView(Context c, Host h) {
+        super(c);
+        host = h;
+        dp = c.getResources().getDisplayMetrics().density;
+        stageP.setColor(0xFFFFFFFF);
+        shadowP.setColor(0x22000000);
+        textP.setTextSize(13 * dp);
+        textP.setColor(Ui.INK);
+        textP.setFakeBoldText(true);
+    }
+
+    // ---------------------------------------------------------------- vista
+    public void fit() {
+        MDoc d = host.doc();
+        if (getWidth() == 0) return;
+        float m = 24 * dp;
+        s = Math.min((getWidth() - 2 * m) / d.w, (getHeight() - 2 * m - 30 * dp) / d.h);
+        tx = (getWidth() - d.w * s) / 2;
+        ty = (getHeight() - d.h * s) / 2 + 10 * dp;
+        fitted = true;
+        invalidate();
+    }
+
+    @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
+        if (!fitted || ow == 0 || (w > h) != (ow > oh)) fit(); // también al girar el teléfono
+    }
+
+    private float dx(float x) { return (x - tx) / s; }
+    private float dy(float y) { return (y - ty) / s; }
+
+    // ---------------------------------------------------------------- selección
+    private final ArrayList<Integer> sel = new ArrayList<>();
+    private int selL = -1, selK = -1;
+
+    public void clearSel() {
+        if (!sel.isEmpty()) { sel.clear(); notifySel(); }
+        subIdx = -1; subCopy = null;
+        invalidate();
+    }
+
+    /** Capas de la línea de tiempo en que se trabaja (la escena o el símbolo que se edita). */
+    private List<MDoc.Layer> timeline() { return host.doc().timeline(host.st().sym); }
+
+    private MDoc.Layer curLayer() {
+        List<MDoc.Layer> T = timeline();
+        int l = host.st().layer;
+        return l >= 0 && l < T.size() ? T.get(l) : null;
+    }
+
+    private void notifySel() {
+        MDoc.Key k = curKey();
+        MDoc.Shape inst = null;
+        if (sel.size() == 1 && k != null && sel.get(0) < k.shapes.size() && k.shapes.get(sel.get(0)).isInst())
+            inst = k.shapes.get(sel.get(0));
+        MDoc.Shape first = !sel.isEmpty() && k != null && sel.get(0) < k.shapes.size() ? k.shapes.get(sel.get(0)) : null;
+        host.selChanged(sel.size(), inst, first);
+    }
+
+    /** Lo que se ve de la capa actual (en un intermedio de interpolación, lo interpolado). */
+    private MDoc.Key curKey() {
+        MDoc.Layer L = curLayer();
+        return L == null ? null : MDoc.shown(L, host.st().frame);
+    }
+
+    /** La selección vale solo para el clave donde se hizo. */
+    private void validateSel() {
+        MDoc.Layer L = curLayer();
+        int k = L == null ? -1 : MDoc.keyIndex(L, host.st().frame);
+        if (host.st().layer != selL || k != selK) { sel.clear(); selL = host.st().layer; selK = k; notifySel(); }
+        MDoc.Key key = curKey();
+        int n = key == null ? 0 : key.shapes.size();
+        for (int i = sel.size() - 1; i >= 0; i--) if (sel.get(i) >= n) sel.remove(i);
+    }
+
+    public int selCount() { return sel.size(); }
+
+    private void setSel(ArrayList<Integer> list) {
+        sel.clear();
+        sel.addAll(list);
+        selL = host.st().layer;
+        MDoc.Layer L = curLayer();
+        selK = L == null ? -1 : MDoc.keyIndex(L, host.st().frame);
+        notifySel();
+    }
+
+    // ---------------------------------------------------------------- órdenes
+    private JSONObject op(String name) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("op", name); o.put("l", host.st().layer); o.put("f", host.st().frame);
+            if (host.st().inSymbol()) o.put("sym", host.st().sym);
+        } catch (JSONException ignored) { }
+        return o;
+    }
+
+    private void submitSet(ArrayList<Integer> idx, ArrayList<MDoc.Shape> shapes) {
+        if (idx.isEmpty()) return;
+        JSONObject o = op("set");
+        try {
+            JSONArray is = new JSONArray(), ss = new JSONArray();
+            for (int i = 0; i < idx.size(); i++) { is.put(idx.get(i)); ss.put(shapes.get(i).toJson()); }
+            o.put("is", is); o.put("ss", ss);
+        } catch (JSONException ignored) { }
+        host.submit(o);
+    }
+
+    private void submitAdd(MDoc.Shape sh) {
+        JSONObject o = op("add");
+        try { o.put("s", sh.toJson()); } catch (JSONException ignored) { }
+        host.submit(o);
+        // la forma nueva queda en el clave de este fotograma: la selección se recalcula
+        validateSel();
+    }
+
+    /** Cambia colores/grosor de lo seleccionado (cuando el principal los cambia). which: "s", "f" o "w". */
+    public void styleSelection(String which) {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null || sel.isEmpty()) return;
+        State st = host.st();
+        ArrayList<Integer> idx = new ArrayList<>();
+        ArrayList<MDoc.Shape> ss = new ArrayList<>();
+        for (int i : sel) {
+            MDoc.Shape sh = k.shapes.get(i).copy();
+            if (sh.isObj()) continue; // los colores de un símbolo se cambian dentro de él; una imagen no tiene
+            if ("s".equals(which)) { if (sh.brush) sh.stroke = st.fill != 0 ? st.fill : st.stroke; else sh.stroke = st.stroke; }
+            else if ("f".equals(which)) { if (sh.brush) sh.stroke = st.fill != 0 ? st.fill : sh.stroke; else sh.fill = st.fill; }
+            else if ("w".equals(which)) { sh.width = sh.brush ? st.width * 3 + 2 : st.width; }
+            idx.add(i); ss.add(sh);
+        }
+        submitSet(idx, ss);
+    }
+
+    public void deleteSelection() {
+        validateSel();
+        if (sel.isEmpty()) { Ui.toast(getContext(), "No hay nada seleccionado"); return; }
+        JSONObject o = op("del");
+        try { o.put("is", new JSONArray(sel)); } catch (JSONException ignored) { }
+        sel.clear();
+        host.submit(o);
+        notifySel();
+    }
+
+    public void orderSelection(boolean front) {
+        validateSel();
+        if (sel.isEmpty()) { Ui.toast(getContext(), "No hay nada seleccionado"); return; }
+        JSONObject o = op("order");
+        try { o.put("is", new JSONArray(sel)); o.put("to", front ? "front" : "back"); } catch (JSONException ignored) { }
+        sel.clear();
+        host.submit(o);
+        notifySel();
+    }
+
+    /** Convierte lo seleccionado en un símbolo gráfico (queda una instancia en su lugar). */
+    public void convertToSymbol() {
+        validateSel();
+        if (sel.isEmpty()) { Ui.toast(getContext(), "Selecciona primero lo que será el símbolo (herramienta Selección)"); return; }
+        if (!editable()) return;
+        JSONObject o = op("toSym");
+        try {
+            o.put("is", new JSONArray(sel));
+            o.put("id", "y" + Long.toString(System.currentTimeMillis(), 36) + Integer.toString((int) (Math.random() * 1296), 36));
+        } catch (JSONException ignored) { }
+        sel.clear();
+        host.submit(o);
+        notifySel();
+        Ui.toast(getContext(), "Símbolo gráfico creado: toca dos veces para animarlo por dentro");
+    }
+
+    /** Cómo se repite el símbolo elegido: 0 repetir, 1 una vez, 2 un solo fotograma. */
+    public void setInstLoop(int mode, int first) {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null) return;
+        ArrayList<Integer> idx = new ArrayList<>();
+        ArrayList<MDoc.Shape> ss = new ArrayList<>();
+        for (int i : sel) {
+            MDoc.Shape sh = k.shapes.get(i);
+            if (!sh.isInst()) continue;
+            sh = sh.copy();
+            if (mode >= 0) sh.loop = mode;
+            if (first >= 0) sh.first = first;
+            idx.add(i); ss.add(sh);
+        }
+        if (idx.isEmpty()) { Ui.toast(getContext(), "Selecciona un símbolo"); return; }
+        submitSet(idx, ss);
+        notifySel();
+    }
+
+    /** Efectos (resplandor y sombra) para todo lo elegido: fx = {glow:{c,s,i}, shadow:{c,s,d,a}}. */
+    public void setFx(JSONObject fx) {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null || sel.isEmpty() || fx == null) { Ui.toast(getContext(), "Elige algo con la flecha"); return; }
+        if (!editable()) return;
+        ArrayList<Integer> idx = new ArrayList<>();
+        ArrayList<MDoc.Shape> ss = new ArrayList<>();
+        for (int i : sel) {
+            if (i >= k.shapes.size()) continue;
+            MDoc.Shape sh = k.shapes.get(i).copy();
+            sh.setFx(fx);
+            idx.add(i); ss.add(sh);
+        }
+        submitSet(idx, ss);
+        notifySel();
+    }
+
+    /** Separar (como Modificar › Separar de Flash): el símbolo elegido vuelve a ser dibujo normal. */
+    public void breakApart() {
+        validateSel();
+        MDoc.Key k = curKey();
+        ArrayList<Integer> is = new ArrayList<>();
+        if (k != null) for (int i : sel) if (k.shapes.get(i).isInst()) is.add(i);
+        if (is.isEmpty()) { Ui.toast(getContext(), "Selecciona un símbolo"); return; }
+        if (!editable()) return;
+        JSONObject o = op("breakApart");
+        try { o.put("is", new JSONArray(is)); } catch (JSONException ignored) { }
+        sel.clear();
+        host.submit(o);
+        notifySel();
+        Ui.toast(getContext(), "Separado: ahora es dibujo normal (↶ para deshacer)");
+    }
+
+    /** Entra a editar el símbolo seleccionado (como el doble toque). */
+    public void editSelectedSymbol() {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k != null && sel.size() == 1 && k.shapes.get(sel.get(0)).isInst()) enter(sel.get(0));
+        else Ui.toast(getContext(), "Selecciona un símbolo");
+    }
+
+    private void enter(int i) {
+        MDoc.Layer L = curLayer();
+        int kf = L == null ? -1 : MDoc.keyIndex(L, host.st().frame);
+        sel.clear();
+        notifySel();
+        host.enterSymbol(host.st().layer, host.st().frame, i);
+        if (kf < 0) invalidate();
+    }
+
+    /** Al cambiar de herramienta: termina el trazado de la pluma. */
+    public void toolChanged() {
+        if (pen != null) finishPen(false);
+        subIdx = -1; subCopy = null;
+        invalidate();
+    }
+
+    // ---------------------------------------------------------------- dibujo
+    private final RectF tmp = new RectF();
+    private final RectF chipMenu = new RectF(), chipFit = new RectF(), chipDone = new RectF(), chipCancel = new RectF(),
+            chipBack = new RectF();
+
+    @Override protected void onDraw(Canvas c) {
+        MDoc d = host.doc();
+        State st = host.st();
+        int f = host.shownFrame();
+        boolean playing = host.playing();
+        if (!playing) validateSel();
+        // capas guardadas como imagen: si nada cambió (solo se mueve el dedo), no se redibuja todo el dibujo
+        boolean canCache = !playing && !st.inSymbol() && getWidth() > 0 && getHeight() > 0;
+        String key = canCache ? cacheKey(d, st, f) : null;
+        if (canCache && key.equals(cacheKey) && backBmp != null) {
+            boolean curOk = curCacheable(st);
+            c.drawBitmap(backBmp, 0, 0, null);
+            if (curOk && curBmp != null) c.drawBitmap(curBmp, 0, 0, null);
+            c.save();
+            c.translate(tx, ty);
+            c.scale(s, s);
+            float hair = 1f / s;
+            Render.use(d);
+            if (!curOk || curBmp == null) {
+                int i = st.layer;
+                if (i >= 0 && i < d.layers.size()) drawLayer(c, d.layers, i, st, f, false, hair);
+            }
+            c.restore();
+            if (frontBmp != null) c.drawBitmap(frontBmp, 0, 0, null);
+            c.save();
+            c.translate(tx, ty);
+            c.scale(s, s);
+            drawOverlayPart(c, d, st, hair);
+            c.restore();
+            drawGuides(c);
+            drawChips(c, false);
+            return;
+        }
+        if (canCache) { removeCallbacks(cacheR); postDelayed(cacheR, 120); }
+        c.drawColor(Ui.WORK);
+
+        c.save();
+        c.translate(tx, ty);
+        c.scale(s, s);
+        float hair = 1f / s;
+        // sombra suave: tres rectángulos transparentes superpuestos
+        for (int k = 1; k <= 3; k++)
+            c.drawRect(k * 2 * hair, k * 3 * hair, d.w + k * 2 * hair, d.h + k * 3 * hair, shadowP);
+        c.drawRect(0, 0, d.w, d.h, stageP);
+        Render.use(d);
+        boolean inSym = st.inSymbol() && !playing;
+        List<MDoc.Layer> T = inSym ? timeline() : d.layers;
+        if (inSym) {
+            // editar en el lugar: la escena atenuada detrás y el símbolo encima, donde está su instancia
+            c.saveLayerAlpha(null, 0x55);
+            java.util.List<State.Level> ch = st.chain();
+            Render.skip(levelInst(d, ch.get(0)));
+            Render.frame(c, d, st.rootFrame(), true, false, hair);
+            Render.skip(null);
+            if (ch.size() > 1) { // símbolo dentro de símbolo: también el símbolo de afuera, atenuado, sin la instancia
+                c.save();
+                c.concat(chainMatrix(ch, ch.size() - 1, mtx2));
+                State.Level pv = ch.get(ch.size() - 1);
+                Render.skip(levelInst(d, pv));
+                Render.timeline(c, d.timeline(pv.psym), pv.pf, true, false, 0, hair);
+                Render.skip(null);
+                c.restore();
+            }
+            c.restore();
+            c.save();
+            c.concat(base(mtx2));
+        }
+        if (st.onion && !playing) Render.onion(c, T, f, 2, hair);
+
+        for (int i = T.size() - 1; i >= 0; i--) drawLayer(c, T, i, st, f, playing, hair);
+
+        if (!playing) drawOverlayPart(c, d, st, hair);
+        if (inSym) {
+            // punto de registro del símbolo (su centro)
+            p(Paint.Style.STROKE, Ui.INK, 1.5f * hair);
+            c.drawLine(-8 * dp * hair, 0, 8 * dp * hair, 0, p);
+            c.drawLine(0, -8 * dp * hair, 0, 8 * dp * hair, p);
+            c.restore();
+        }
+        c.restore();
+
+        drawGuides(c);
+        drawChips(c, playing);
+    }
+
+    private final Matrix mtx = new Matrix(), mtx2 = new Matrix(), inv = new Matrix(), invBase = new Matrix();
+
+    /** Una capa de la mesa; la actual (sin reproducir) con lo que se está moviendo, borrando o editando. */
+    private void drawLayer(Canvas c, List<MDoc.Layer> T, int i, State st, int f, boolean playing, float hair) {
+        MDoc.Layer L = T.get(i);
+        if (!L.vis || L.audio) return;
+        MDoc.Pose ps = i == st.layer && !playing ? curPose() : MDoc.pose(L, f);
+        if (ps == null) return;
+        int outline = L.out ? L.color : 0;
+        if (i != st.layer || playing) { Render.pose(c, ps, 0, outline, 1.5f * hair); return; }
+        MDoc.Key k = ps.key;
+        int save = ps.alpha < 1 && outline == 0 ? c.saveLayerAlpha(null, Math.round(ps.alpha * 255)) : c.save();
+        c.concat(Render.matrix(ps, mtx));
+        Render.at(ps.frame - ps.keyFrame);
+        float lh = 1.5f * hair / poseScale(ps);
+        for (int j = 0; j < k.shapes.size(); j++) {
+            MDoc.Shape sh = k.shapes.get(j);
+            if (j == subIdx && subCopy != null) sh = subCopy;
+            boolean mv = moving && sel.contains(j);
+            if (erasing.contains(j)) { c.saveLayerAlpha(null, 0x40); Render.shape(c, sh, 0, outline, lh); c.restore(); continue; }
+            if (mv) { c.save(); c.translate(mdx, mdy); }
+            Render.shape(c, sh, 0, outline, lh);
+            if (mv) c.restore();
+        }
+        c.restoreToCount(save);
+    }
+
+    /** Lo que va encima de la capa actual (trazo en curso, selección, nodos…), en sus coordenadas. */
+    private void drawOverlayPart(Canvas c, MDoc d, State st, float hair) {
+        MDoc.Pose cp = curPose();
+        c.save();
+        if (cp != null) { c.concat(Render.matrix(cp, mtx)); Render.at(cp.frame - cp.keyFrame); }
+        drawOverlay(c, d, st, hair / poseScale(cp));
+        c.restore();
+        if (st.tool == State.FREE) drawFreeBox(c, hair);
+    }
+
+    // ---------------------------------------------------------------- capas guardadas como imagen
+    /*
+     * Mientras se dibuja, lo de abajo (fondo, papel cebolla y capas de abajo), la capa actual y las capas de arriba
+     * se guardan en tres imágenes del tamaño de la pantalla. Cada cuadro solo pega esas imágenes y dibuja encima lo
+     * que se está haciendo con el dedo: con dibujos pesados o con efectos ya no se redibuja todo a cada movimiento.
+     * Se rehacen (120 ms después) cuando cambia el documento, el fotograma, la capa, el zoom o llega una imagen.
+     */
+    private android.graphics.Bitmap backBmp, curBmp, frontBmp;
+    private String cacheKey;
+
+    private String cacheKey(MDoc d, State st, int f) {
+        return d.version + "|" + f + "|" + st.layer + "|" + tx + "|" + ty + "|" + s + "|" + st.onion + "|"
+                + getWidth() + "x" + getHeight() + "|" + Images.gen + "|" + d.layers.size();
+    }
+
+    /** La capa actual se puede pegar como imagen si no se está moviendo, borrando ni transformando nada de ella. */
+    private boolean curCacheable(State st) {
+        return !moving && erasing.isEmpty() && subCopy == null && xfPose == null && st.tool != State.FREE;
+    }
+
+    private final Runnable cacheR = this::buildCache;
+
+    private void buildCache() {
+        MDoc d = host.doc();
+        State st = host.st();
+        if (host.playing() || st.inSymbol() || getWidth() <= 0 || getHeight() <= 0) return;
+        int f = host.shownFrame();
+        String key = cacheKey(d, st, f);
+        if (key.equals(cacheKey)) return;
+        int w = getWidth(), h = getHeight();
+        try {
+            backBmp = bmp(backBmp, w, h);
+            curBmp = bmp(curBmp, w, h);
+            frontBmp = bmp(frontBmp, w, h);
+        } catch (OutOfMemoryError e) { dropCache(); return; }
+        float hair = 1f / s;
+        Render.use(d);
+        List<MDoc.Layer> T = d.layers;
+        int cur = st.layer;
+        // abajo: fondo, sombra del escenario, escenario, papel cebolla y capas de abajo
+        Canvas c = new Canvas(backBmp);
+        c.drawColor(Ui.WORK);
+        c.translate(tx, ty);
+        c.scale(s, s);
+        for (int k = 1; k <= 3; k++)
+            c.drawRect(k * 2 * hair, k * 3 * hair, d.w + k * 2 * hair, d.h + k * 3 * hair, shadowP);
+        c.drawRect(0, 0, d.w, d.h, stageP);
+        if (st.onion) Render.onion(c, T, f, 2, hair);
+        for (int i = T.size() - 1; i > cur; i--) drawLayer(c, T, i, st, f, false, hair);
+        // la capa actual, tal como está guardada (sin nada moviéndose)
+        curBmp.eraseColor(0);
+        c = new Canvas(curBmp);
+        c.translate(tx, ty);
+        c.scale(s, s);
+        if (cur >= 0 && cur < T.size()) {
+            MDoc.Layer L = T.get(cur);
+            MDoc.Pose ps = L.vis && !L.audio ? MDoc.pose(L, f) : null;
+            if (ps != null) Render.pose(c, ps, 0, L.out ? L.color : 0, 1.5f * hair);
+        }
+        // arriba: las capas de encima
+        frontBmp.eraseColor(0);
+        c = new Canvas(frontBmp);
+        c.translate(tx, ty);
+        c.scale(s, s);
+        for (int i = Math.min(cur, T.size()) - 1; i >= 0; i--) drawLayer(c, T, i, st, f, false, hair);
+        cacheKey = key;
+        invalidate();
+    }
+
+    private static android.graphics.Bitmap bmp(android.graphics.Bitmap b, int w, int h) {
+        if (b != null && b.getWidth() == w && b.getHeight() == h) return b;
+        return android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
+    }
+
+    private void dropCache() {
+        removeCallbacks(cacheR);
+        backBmp = curBmp = frontBmp = null;
+        cacheKey = null;
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        dropCache();
+    }
+
+    /** La instancia de un nivel (en su escena o símbolo de afuera), o null si ya no existe. */
+    private static MDoc.Shape levelInst(MDoc d, State.Level v) {
+        java.util.List<MDoc.Layer> T = d.timeline(v.psym);
+        if (v.pl < 0 || v.pl >= T.size()) return null;
+        MDoc.Pose pp = MDoc.pose(T.get(v.pl), v.pf);
+        if (pp == null || v.pi < 0 || v.pi >= pp.key.shapes.size()) return null;
+        MDoc.Shape sh = pp.key.shapes.get(v.pi);
+        return sh.isInst() && v.sym.equals(sh.sym) ? sh : null;
+    }
+
+    /** Matriz de los primeros n niveles: coordenadas del símbolo de ese nivel → escena. */
+    private Matrix chainMatrix(java.util.List<State.Level> ch, int n, Matrix out) {
+        out.reset();
+        MDoc d = host.doc();
+        Matrix m = new Matrix();
+        for (int i = 0; i < n; i++) {
+            State.Level v = ch.get(i);
+            MDoc.Shape inst = levelInst(d, v);
+            if (inst == null) { out.reset(); return out; }
+            MDoc.Pose pp = MDoc.pose(d.timeline(v.psym).get(v.pl), v.pf);
+            Render.matrix(pp, m);
+            m.preTranslate(inst.n[0], inst.n[1]);
+            out.preConcat(m);
+        }
+        return out;
+    }
+
+    /** La instancia por la que se entró a editar el símbolo (null si se está en la escena o ya no existe). */
+    private MDoc.Shape editInst() {
+        State st = host.st();
+        if (!st.inSymbol()) return null;
+        java.util.List<State.Level> ch = st.chain();
+        return levelInst(host.doc(), ch.get(ch.size() - 1));
+    }
+
+    /** Matriz del símbolo que se edita en el lugar → escena (identidad si se está en la escena). Con símbolos
+     *  dentro de símbolos, encadena las instancias de todos los niveles. */
+    private Matrix base(Matrix out) {
+        State st = host.st();
+        if (!st.inSymbol() || editInst() == null) { out.reset(); return out; }
+        java.util.List<State.Level> ch = st.chain();
+        return chainMatrix(ch, ch.size(), out);
+    }
+
+    /** Punto de la escena → coordenadas del símbolo que se edita (o la escena). */
+    private float[] toBase(float x, float y) {
+        pt[0] = x; pt[1] = y;
+        invBase.mapPoints(pt);
+        return pt;
+    }
+    private final float[] pt = new float[2];
+
+    /** Pose de la capa actual en el fotograma que se ve (o la que se está transformando). */
+    private MDoc.Pose curPose() {
+        if (xfPose != null) return xfPose;
+        MDoc.Layer L = curLayer();
+        return L == null ? null : MDoc.pose(L, host.shownFrame());
+    }
+
+    private static float poseScale(MDoc.Pose p) {
+        return p == null ? 1 : Math.max(0.01f, (Math.abs(p.sx) + Math.abs(p.sy)) / 2);
+    }
+
+    /** Punto del documento → coordenadas propias de la capa actual (deshace su transformación). */
+    private void prepareLocal() {
+        Matrix b = base(mtx2);
+        b.invert(invBase);
+        MDoc.Pose p = curPose();
+        Matrix full = new Matrix();
+        if (p != null) Render.matrix(p, full);
+        full.postConcat(b);
+        full.invert(inv);
+        Render.use(host.doc());
+        if (p != null) Render.at(p.frame - p.keyFrame);
+    }
+
+    private float[] local(float x, float y) {
+        pt[0] = x; pt[1] = y;
+        inv.mapPoints(pt);
+        return pt;
+    }
+
+    private void drawOverlay(Canvas c, MDoc d, State st, float hair) {
+        MDoc.Key k = curKey();
+        // selección: rectángulo punteado azul alrededor de cada forma
+        if (k != null && (st.tool == State.SEL || st.tool == State.SUB)) {
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(Ui.BLUE);
+            p.setStrokeWidth(1.5f * hair);
+            p.setPathEffect(new DashPathEffect(new float[]{5 * hair, 4 * hair}, 0));
+            for (int i : sel) {
+                if (i >= k.shapes.size()) continue;
+                tmp.set(Render.bounds(i == subIdx && subCopy != null ? subCopy : k.shapes.get(i)));
+                if (moving) tmp.offset(mdx, mdy);
+                tmp.inset(-3 * hair, -3 * hair);
+                c.drawRect(tmp, p);
+            }
+            p.setPathEffect(null);
+            if (st.tool == State.SUB) for (int i : sel) {
+                if (i >= k.shapes.size() || k.shapes.get(i).isObj()) continue;
+                drawNodes(c, i == subIdx && subCopy != null ? subCopy : k.shapes.get(i), hair, -1);
+            }
+        }
+        if (marquee) {
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0x222F7BE0);
+            tmp.set(Math.min(sx, cx), Math.min(sy, cy), Math.max(sx, cx), Math.max(sy, cy));
+            c.drawRect(tmp, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(Ui.BLUE);
+            p.setStrokeWidth(hair);
+            c.drawRect(tmp, p);
+        }
+        if (temp != null) Render.shape(c, temp, 0, 0, hair);
+        if (pen != null) {
+            MDoc.Shape ps = penShape(false);
+            Render.shape(c, ps, 0, 0, hair);
+            drawNodes(c, ps, hair, 0);
+        }
+    }
+
+    private void drawNodes(Canvas c, MDoc.Shape sh, float hair, int highlight) {
+        float r = 4.5f * dp * hair, hr = 3.5f * dp * hair;
+        p.setStrokeWidth(hair * 1.2f);
+        for (int i = 0; i < sh.count(); i++) {
+            float x = sh.n[i * 6], y = sh.n[i * 6 + 1];
+            float ix = sh.n[i * 6 + 2], iy = sh.n[i * 6 + 3], ox = sh.n[i * 6 + 4], oy = sh.n[i * 6 + 5];
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(Ui.BLUE);
+            if (ix != x || iy != y) { c.drawLine(x, y, ix, iy, p); c.drawCircle(ix, iy, hr, p); }
+            if (ox != x || oy != y) { c.drawLine(x, y, ox, oy, p); c.drawCircle(ox, oy, hr, p); }
+            float rr = i == highlight ? r * 1.6f : r;
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xFFFFFFFF);
+            c.drawRect(x - rr, y - rr, x + rr, y + rr, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(i == highlight ? Ui.ORANGE : Ui.BLUE);
+            c.drawRect(x - rr, y - rr, x + rr, y + rr, p);
+        }
+    }
+
+    private void chip(Canvas c, RectF r, String text, boolean dark) {
+        chipP.setStyle(Paint.Style.FILL);
+        chipP.setColor(dark ? 0xEE2FA866 : 0xEEFFFFFF);
+        c.drawRoundRect(r, r.height() / 2, r.height() / 2, chipP);
+        chipP.setStyle(Paint.Style.STROKE);
+        chipP.setStrokeWidth(dp);
+        chipP.setColor(0x992FA866);
+        c.drawRoundRect(r, r.height() / 2, r.height() / 2, chipP);
+        textP.setColor(dark ? 0xFFFFFFFF : Ui.INK);
+        float tw = textP.measureText(text);
+        c.drawText(text, r.centerX() - tw / 2, r.centerY() + textP.getTextSize() * 0.35f, textP);
+    }
+
+    private void drawChips(Canvas c, boolean playing) {
+        float h = 30 * dp, m = 10 * dp;
+        String st = host.status();
+        float w = textP.measureText(st) + 28 * dp;
+        tmp.set(m, m, m + w, m + h);
+        chip(c, tmp, st, false);
+        if (host.st().inSymbol() && !playing) {
+            String b = "↩ " + host.doc().scene;
+            float bw = textP.measureText(b) + 28 * dp;
+            chipBack.set(m + w + 8 * dp, m, m + w + 8 * dp + bw, m + h);
+            chip(c, chipBack, b, true);
+        } else chipBack.setEmpty();
+        chipMenu.set(getWidth() - m - h * 1.4f, m, getWidth() - m, m + h);
+        chip(c, chipMenu, "☰", false);
+        String z = Math.round(s * 100) + " %";
+        float zw = textP.measureText(z) + 28 * dp;
+        chipFit.set(getWidth() - m - zw, getHeight() - m - h, getWidth() - m, getHeight() - m);
+        chip(c, chipFit, z, false);
+        if (pen != null && !playing) {
+            float bw = 120 * dp;
+            chipDone.set(getWidth() / 2f - bw - 6 * dp, getHeight() - m - h, getWidth() / 2f - 6 * dp, getHeight() - m);
+            chipCancel.set(getWidth() / 2f + 6 * dp, getHeight() - m - h, getWidth() / 2f + 6 * dp + bw, getHeight() - m);
+            chip(c, chipDone, "✓ Terminar", true);
+            chip(c, chipCancel, "✕ Cancelar", false);
+        } else { chipDone.setEmpty(); chipCancel.setEmpty(); }
+    }
+
+    // ---------------------------------------------------------------- toque
+    private boolean pinching, gesture, blocked;
+    private float pd0, ps0, pmx, pmy, pdocX, pdocY;
+    private float sx, sy, cx, cy;          // inicio y punto actual (documento)
+    private float lsx, lsy;                // último punto en pantalla (mano)
+    private boolean moving, marquee, dragged;
+    private float mdx, mdy;
+    private MDoc.Shape temp;
+    private ArrayList<float[]> pts;
+    private final HashSet<Integer> erasing = new HashSet<>();
+    private ArrayList<float[]> pen;        // nodos de la pluma en construcción
+    private boolean penClosing, penFinishing, penNew;
+    private int subIdx = -1, subNode = -1, subPart;
+    private long lastTap;
+    private boolean ghost;
+    private int lastTapI = -2, lastHit = -1;
+    private MDoc.Shape subCopy;
+
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (e.getPointerCount() >= 2) {
+            if (!pinching) { cancelGesture(); pinchStart(e); }
+            else pinchMove(e);
+            return true;
+        }
+        if (pinching) {
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) pinching = false;
+            return true;
+        }
+        float x = e.getX(), y = e.getY();
+        if (pointerGesture(e, a, x, y)) return true;
+        // toques que no son del usuario dibujando (como en DUAL-Draw): la palma o el canto de la mano (toque muy
+        // ancho) y los que empiezan pegados al borde (la unión entre los teléfonos, la mano que los sostiene)
+        if (a == MotionEvent.ACTION_DOWN) {
+            float mm = getResources().getDisplayMetrics().xdpi / 25.4f;
+            boolean finger = e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+            boolean edge = x < 4 * dp || y < 4 * dp || x > getWidth() - 4 * dp || y > getHeight() - 4 * dp;
+            ghost = finger && (e.getTouchMajor() > 20 * mm || edge);
+        }
+        if (ghost) {
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) ghost = false;
+            return true;
+        }
+        if (a == MotionEvent.ACTION_DOWN) {
+            if (chipMenu.contains(x, y)) { host.menu(); return true; }
+            if (chipFit.contains(x, y)) { fit(); return true; }
+            if (chipDone.contains(x, y)) { finishPen(false); return true; }
+            if (chipCancel.contains(x, y)) { pen = null; invalidate(); return true; }
+            if (host.playing()) return true;
+            gesture = true;
+            blocked = false;
+            lsx = x; lsy = y;
+            if (chipBack.contains(x, y)) { host.exitSymbol(); return true; }
+            prepareLocal();
+            if (host.st().tool == State.FREE) { float[] b = toBase(dx(x), dy(y)); freeDown(b[0], b[1]); invalidate(); return true; }
+            float[] q = snapped(local(dx(x), dy(y)));
+            down(q[0], q[1]);
+        } else if (!gesture) {
+            return true;
+        } else if (a == MotionEvent.ACTION_MOVE) {
+            if (host.st().tool == State.FREE) { float[] b = toBase(dx(x), dy(y)); freeMove(b[0], b[1]); }
+            else { float[] q = snapped(local(dx(x), dy(y))); move(q[0], q[1], x, y); }
+            lsx = x; lsy = y;
+        } else if (a == MotionEvent.ACTION_UP) {
+            gesture = false;
+            int tool = host.st().tool;
+            // un toque cortísimo sin mover el dedo no deja un punto con el lápiz o el pincel (suele ser un roce);
+            // para hacer un punto a propósito basta mantener el dedo un instante
+            if ((tool == State.PENCIL || tool == State.BRUSH) && !dragged && e.getEventTime() - e.getDownTime() < 120) {
+                cancelGesture();
+                return true;
+            }
+            if (tool == State.FREE) freeUp();
+            else { float[] q = snapped(local(dx(x), dy(y))); up(q[0], q[1]); }
+        } else if (a == MotionEvent.ACTION_CANCEL) {
+            cancelGesture();
+        }
+        if ((a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) && savedTool >= 0) {
+            host.st().tool = savedTool; // la goma del lápiz era solo mientras tocaba
+            savedTool = -1;
+        }
+        invalidate();
+        return true;
+    }
+
+    private void pinchStart(MotionEvent e) {
+        pinching = true;
+        pd0 = Math.max(1, dist(e));
+        ps0 = s;
+        pmx = (e.getX(0) + e.getX(1)) / 2;
+        pmy = (e.getY(0) + e.getY(1)) / 2;
+        pdocX = dx(pmx); pdocY = dy(pmy);
+    }
+
+    private void pinchMove(MotionEvent e) {
+        float mx = (e.getX(0) + e.getX(1)) / 2, my = (e.getY(0) + e.getY(1)) / 2;
+        s = Math.max(0.05f, Math.min(30f, ps0 * dist(e) / pd0));
+        tx = mx - pdocX * s;
+        ty = my - pdocY * s;
+        invalidate();
+    }
+
+    private static float dist(MotionEvent e) {
+        return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1));
+    }
+
+    private void cancelGesture() {
+        gesture = false;
+        moving = marquee = false;
+        temp = null; pts = null;
+        erasing.clear();
+        subCopy = null; subNode = -1;
+        xfPose = null; xfMode = 0;
+        if (pen != null && penNew && !pen.isEmpty()) pen.remove(pen.size() - 1);
+        penNew = penClosing = penFinishing = false;
+        invalidate();
+    }
+
+    /** ¿Se puede editar la capa actual? Si no, avisa una vez por gesto. */
+    private boolean editable() {
+        MDoc.Layer L = curLayer();
+        if (L != null && L.vis && !L.lock && !L.audio) return true;
+        if (!blocked) Ui.toast(getContext(), L == null ? "No hay capa" : L.audio ? "Es una capa de sonido: elige una capa de dibujo"
+                : !L.vis ? "La capa está oculta" : "La capa está bloqueada");
+        blocked = true;
+        return false;
+    }
+
+    private float tol() { return 12 * dp / s; }
+
+    private void down(float x, float y) {
+        State st = host.st();
+        sx = cx = x; sy = cy = y;
+        dragged = false;
+        switch (st.tool) {
+            case State.HAND: return;
+            case State.SEL: {
+                if (curLayer() == null) return;
+                MDoc.Key k = curKey();
+                int i = Render.hitKey(k, x, y, tol(), Render.HIT_FILL | Render.HIT_STROKE);
+                lastHit = i;
+                if (i >= 0) {
+                    if (!sel.contains(i)) { ArrayList<Integer> l = new ArrayList<>(); l.add(i); setSel(l); }
+                    moving = true; mdx = mdy = 0;
+                } else marquee = true;
+                return;
+            }
+            case State.SUB: subDown(x, y); return;
+            case State.PEN: penDown(x, y); return;
+            case State.LINE: case State.RECT: case State.OVAL:
+                if (!editable()) return;
+                temp = new MDoc.Shape();
+                return;
+            case State.PENCIL: case State.BRUSH:
+                if (!editable()) return;
+                pts = new ArrayList<>();
+                pts.add(new float[]{x, y});
+                temp = new MDoc.Shape();
+                freehandShape();
+                return;
+            case State.ERASER:
+                if (!editable()) return;
+                if (st.eraseMode == Brush.E_FAUCET) { eraseAt(x, y); return; }
+                pts = new ArrayList<>();
+                pts.add(new float[]{x, y});
+                temp = eraserPreview();
+                return;
+            case State.BUCKET: case State.INK: case State.DROPPER:
+                return; // actúan al soltar
+        }
+    }
+
+    private void move(float x, float y, float sxp, float syp) {
+        State st = host.st();
+        if (Math.hypot((x - sx) * s, (y - sy) * s) > 6 * dp) dragged = true;
+        cx = x; cy = y;
+        switch (st.tool) {
+            case State.HAND:
+                tx += sxp - lsx; ty += syp - lsy;
+                return;
+            case State.SEL:
+                if (moving) { mdx = x - sx; mdy = y - sy; }
+                return;
+            case State.SUB: subMove(x, y); return;
+            case State.PEN: penMove(x, y); return;
+            case State.LINE: case State.RECT: case State.OVAL:
+                if (temp != null) buildPrimitive(st.tool);
+                return;
+            case State.PENCIL: case State.BRUSH:
+                if (pts == null) return;
+                float[] last = pts.get(pts.size() - 1);
+                if (Math.hypot(x - last[0], y - last[1]) * s >= 2 * dp) { pts.add(new float[]{x, y}); freehandShape(); }
+                return;
+            case State.ERASER:
+                if (blocked) return;
+                if (st.eraseMode == Brush.E_FAUCET) { eraseAt(x, y); return; }
+                if (pts == null) return;
+                float[] le = pts.get(pts.size() - 1);
+                if (Math.hypot(x - le[0], y - le[1]) * s >= 2 * dp) { pts.add(new float[]{x, y}); temp = eraserPreview(); }
+        }
+    }
+
+    /** Ancho del pincel y del borrador (en unidades del documento). */
+    private float brushWidth() { return host.st().width * 3 + 2; }
+
+    /** Muestra por dónde pasa el borrador (franja translúcida). */
+    private MDoc.Shape eraserPreview() {
+        MDoc.Shape e = new MDoc.Shape();
+        e.n = Render.smooth(pts, 0.6f);
+        if (pts.size() == 1) { float[] q = pts.get(0); e.n = new float[]{q[0], q[1], q[0], q[1], q[0], q[1]}; }
+        e.stroke = 0x66E53935;
+        e.width = brushWidth() + 2;
+        e.brush = true;
+        e.dirty();
+        return e;
+    }
+
+    /** Píxeles de pantalla por unidad de la capa (para la resolución del pincel y el borrador). */
+    private float pxPerUnit() { return s * poseScale(curPose()); }
+
+    private void up(float x, float y) {
+        State st = host.st();
+        cx = x; cy = y;
+        switch (st.tool) {
+            case State.SEL: {
+                long now = System.currentTimeMillis();
+                if (!dragged) {
+                    int hitI = moving && sel.size() >= 1 ? lastHit : -1;
+                    boolean dbl = now - lastTap < 450 && hitI == lastTapI;
+                    lastTap = now; lastTapI = hitI;
+                    if (dbl) {
+                        MDoc.Key k = curKey();
+                        if (hitI >= 0 && k != null && hitI < k.shapes.size() && k.shapes.get(hitI).isInst()) {
+                            moving = false; enter(hitI); lastTap = 0; return;
+                        }
+                        if (hitI < 0 && host.st().inSymbol()) { marquee = false; lastTap = 0; host.exitSymbol(); return; }
+                    }
+                }
+                if (moving) {
+                    moving = false;
+                    if (dragged && editable()) {
+                        MDoc.Key k = curKey();
+                        ArrayList<MDoc.Shape> ss = new ArrayList<>();
+                        ArrayList<Integer> idx = new ArrayList<>();
+                        if (k != null) for (int i : sel) {
+                            MDoc.Shape sh = k.shapes.get(i).copy();
+                            sh.translate(mdx, mdy);
+                            idx.add(i); ss.add(sh);
+                        }
+                        submitSet(idx, ss);
+                    }
+                    mdx = mdy = 0;
+                } else if (marquee) {
+                    marquee = false;
+                    ArrayList<Integer> l = new ArrayList<>();
+                    MDoc.Key k = curKey();
+                    if (dragged && k != null) {
+                        RectF r = new RectF(Math.min(sx, x), Math.min(sy, y), Math.max(sx, x), Math.max(sy, y));
+                        for (int i = 0; i < k.shapes.size(); i++)
+                            if (RectF.intersects(r, Render.bounds(k.shapes.get(i)))) l.add(i);
+                    }
+                    setSel(l);
+                }
+                return;
+            }
+            case State.SUB: subUp(); return;
+            case State.PEN: penUp(); return;
+            case State.LINE: case State.RECT: case State.OVAL:
+                if (temp != null && dragged) { buildPrimitive(st.tool); submitAdd(temp); }
+                temp = null;
+                return;
+            case State.BRUSH:
+                if (pts != null) {
+                    pts.add(new float[]{x, y});
+                    MDoc.Key bk = curKey();
+                    int col = st.fill != 0 ? st.fill : (st.stroke != 0 ? st.stroke : 0xFF000000);
+                    Brush.Paint1 r = bk == null ? null : Brush.paint(bk, pts, brushWidth(), col, st.brushMode, pxPerUnit());
+                    if (r != null && r.shape != null) {
+                        JSONObject o = op("fillArea");
+                        try { o.put("s", r.shape.toJson()); o.put("at", r.at); o.put("rm", new JSONArray()); } catch (JSONException ignored) { }
+                        host.submit(o);
+                        validateSel();
+                    } else if (r != null && r.error != null) Ui.toast(getContext(), r.error);
+                }
+                pts = null; temp = null;
+                return;
+            case State.PENCIL:
+                if (pts != null) {
+                    pts.add(new float[]{x, y});
+                    freehandShape();
+                    submitAdd(temp);
+                }
+                pts = null; temp = null;
+                return;
+            case State.ERASER:
+                if (st.eraseMode != Brush.E_FAUCET) {
+                    if (pts != null && !blocked) {
+                        pts.add(new float[]{x, y});
+                        MDoc.Key ek = curKey();
+                        Brush.Cut cut = ek == null ? null : Brush.erase(ek, pts, brushWidth(), st.eraseMode, pxPerUnit());
+                        if (cut != null && !cut.index.isEmpty()) {
+                            JSONObject o = op("replace");
+                            try {
+                                JSONArray rep = new JSONArray();
+                                for (int j = 0; j < cut.index.size(); j++) {
+                                    JSONObject e = new JSONObject();
+                                    e.put("i", cut.index.get(j));
+                                    JSONArray ss = new JSONArray();
+                                    for (MDoc.Shape part : cut.parts.get(j)) ss.put(part.toJson());
+                                    e.put("ss", ss);
+                                    rep.put(e);
+                                }
+                                o.put("rep", rep);
+                            } catch (JSONException ignored) { }
+                            host.submit(o);
+                            validateSel();
+                        }
+                    }
+                    pts = null; temp = null;
+                    return;
+                }
+                if (!erasing.isEmpty()) {
+                    JSONObject o = op("del");
+                    try { o.put("is", new JSONArray(new ArrayList<>(erasing))); } catch (JSONException ignored) { }
+                    erasing.clear();
+                    host.submit(o);
+                }
+                return;
+            case State.BUCKET: {
+                // un toque con el dedo siempre se mueve un poco: solo un arrastre largo no pinta
+                if (Math.hypot((x - sx) * s, (y - sy) * s) > 24 * dp || !editable()) return;
+                x = sx; y = sy; // donde se tocó
+                MDoc.Key k = curKey();
+                if (k == null) return;
+                if (st.fill == 0) { Ui.toast(getContext(), "Elige un color de relleno"); return; }
+                // un símbolo no se pinta desde afuera: se edita por dentro (como en Flash)
+                int top = Render.hitKey(k, x, y, 0, Render.HIT_FILL | Render.HIT_STROKE | Render.HIT_INSIDE);
+                if (top >= 0 && k.shapes.get(top).isImg()) { Ui.toast(getContext(), "Es una imagen: el cubo no la pinta"); return; }
+                if (top >= 0 && k.shapes.get(top).isInst()) {
+                    Ui.toast(getContext(), "Es un símbolo: tócalo dos veces con Selección para pintarlo por dentro");
+                    return;
+                }
+                // como el balde de DUAL-Draw: la zona del color tocado (con tolerancia), cerrando huecos
+                Fill.Opts fo = new Fill.Opts();
+                fo.tol = st.tol;
+                fo.gapDoc = st.gap * dp / (s * poseScale(curPose()));
+                fo.all = st.fillAll;
+                fo.color = st.fill;
+                final MDoc.Pose cp = curPose();
+                RectF stageR = new RectF(0, 0, host.doc().w, host.doc().h);
+                Matrix toLocal = new Matrix();
+                {   // escena → coordenadas de esta capa (deshace la pose de la capa y, dentro de un símbolo, su instancia)
+                    Matrix full = new Matrix();
+                    if (cp != null) Render.matrix(cp, full);
+                    full.postConcat(base(new Matrix()));
+                    full.invert(toLocal);
+                    toLocal.mapRect(stageR);
+                }
+                final Matrix tl = toLocal;
+                Fill.Scene scene = c -> {
+                    c.save();
+                    c.concat(tl);
+                    Render.frame(c, host.doc(), host.st().rootFrame(), true, false, 1);
+                    c.restore();
+                };
+                Fill.Result r = Fill.find(k, x, y, fo, stageR, scene);
+                // como "cerrar huecos pequeños" de Flash: un dibujo a mano casi nunca queda cerrado del todo; si la
+                // pintura se escapa, se prueba cerrando huecos chicos antes de rendirse
+                float userGap = fo.gapDoc, unit = dp / (s * poseScale(curPose()));
+                for (float g : new float[]{3, 6, 10}) {
+                    if (!r.leaked || g * unit <= userGap) continue;
+                    fo.gapDoc = g * unit;
+                    r = Fill.find(k, x, y, fo, stageR, scene);
+                }
+                if (r.recolor >= 0) {
+                    MDoc.Shape sh = k.shapes.get(r.recolor).copy();
+                    sh.fill = st.fill;
+                    one(r.recolor, sh);
+                } else if (r.shape != null) {
+                    JSONObject o = op("fillArea");
+                    try { o.put("s", r.shape.toJson()); o.put("at", r.at); o.put("rm", new JSONArray(r.remove)); } catch (JSONException ignored) { }
+                    host.submit(o);
+                    validateSel();
+                } else if (r.error != null) Ui.toast(getContext(), r.error);
+                return;
+            }
+            case State.INK: {
+                if (dragged || !editable()) return;
+                MDoc.Key k = curKey();
+                int i = Render.hitKey(k, x, y, tol(), Render.HIT_STROKE | Render.HIT_FILL);
+                if (i < 0) return;
+                MDoc.Shape sh = k.shapes.get(i).copy();
+                if (sh.isObj()) return;
+                if (st.stroke == 0 && !sh.closed) { Ui.toast(getContext(), "Una línea abierta necesita color de trazo"); return; }
+                sh.stroke = st.stroke;
+                if (!sh.brush) sh.width = st.width;
+                one(i, sh);
+                return;
+            }
+            case State.DROPPER: {
+                if (dragged) return;
+                MDoc.Key k = curKey();
+                int i = Render.hitKey(k, x, y, tol(), Render.HIT_STROKE | Render.HIT_FILL);
+                if (i < 0) return;
+                MDoc.Shape sh = k.shapes.get(i);
+                if (sh.isObj()) return;
+                if (sh.brush) host.picked(st.stroke, sh.stroke, Math.max(1, (sh.width - 2) / 3));
+                else host.picked(sh.stroke, sh.closed ? sh.fill : st.fill, sh.width);
+            }
+        }
+    }
+
+    private void one(int i, MDoc.Shape sh) {
+        ArrayList<Integer> idx = new ArrayList<>(); idx.add(i);
+        ArrayList<MDoc.Shape> ss = new ArrayList<>(); ss.add(sh);
+        submitSet(idx, ss);
+    }
+
+    private boolean instWarned;
+
+    private void eraseAt(float x, float y) {
+        MDoc.Key k = curKey();
+        if (k == null) return;
+        for (int i = 0; i < k.shapes.size(); i++) {
+            MDoc.Shape sh = k.shapes.get(i);
+            if (erasing.contains(i) || !Render.hit(sh, x, y, 8 * dp / s, Render.HIT_FILL | Render.HIT_STROKE)) continue;
+            if (sh.isObj()) { // el borrador no borra símbolos ni imágenes (como en Flash)
+                if (!instWarned) Ui.toast(getContext(), "El borrador no borra símbolos ni imágenes: elígelos con Selección y toca ✕");
+                instWarned = true;
+                continue;
+            }
+            erasing.add(i);
+        }
+    }
+
+    // ---------------------------------------------------------------- formas básicas y mano alzada
+    private void style(MDoc.Shape sh, boolean closed) {
+        State st = host.st();
+        sh.closed = closed;
+        sh.width = st.width;
+        sh.stroke = st.stroke;
+        sh.fill = closed ? st.fill : 0;
+        if (sh.stroke == 0 && sh.fill == 0) sh.stroke = 0xFF000000;
+        sh.dirty();
+    }
+
+    private void buildPrimitive(int tool) {
+        float x0 = Math.min(sx, cx), y0 = Math.min(sy, cy), x1 = Math.max(sx, cx), y1 = Math.max(sy, cy);
+        if (tool == State.LINE) {
+            temp.n = concat(Render.corner(sx, sy), Render.corner(cx, cy));
+            style(temp, false);
+            if (temp.stroke == 0) temp.stroke = 0xFF000000;
+        } else if (tool == State.RECT) {
+            temp.n = concat(concat(Render.corner(x0, y0), Render.corner(x1, y0)),
+                    concat(Render.corner(x1, y1), Render.corner(x0, y1)));
+            style(temp, true);
+        } else {
+            float rx = (x1 - x0) / 2, ry = (y1 - y0) / 2, ox = x0 + rx, oy = y0 + ry, k = 0.5523f;
+            temp.n = new float[]{
+                    ox, oy - ry, ox - k * rx, oy - ry, ox + k * rx, oy - ry,
+                    ox + rx, oy, ox + rx, oy - k * ry, ox + rx, oy + k * ry,
+                    ox, oy + ry, ox + k * rx, oy + ry, ox - k * rx, oy + ry,
+                    ox - rx, oy, ox - rx, oy + k * ry, ox - rx, oy - k * ry};
+            style(temp, true);
+        }
+        temp.dirty();
+    }
+
+    private void freehandShape() {
+        State st = host.st();
+        temp.n = Render.smooth(pts, 1.2f * dp / s);
+        temp.closed = false;
+        temp.fill = 0;
+        if (st.tool == State.BRUSH) {
+            temp.brush = true;
+            temp.stroke = st.fill != 0 ? st.fill : (st.stroke != 0 ? st.stroke : 0xFF000000);
+            temp.width = st.width * 3 + 2;
+        } else {
+            temp.stroke = st.stroke != 0 ? st.stroke : 0xFF000000;
+            temp.width = st.width;
+        }
+        temp.dirty();
+    }
+
+    private static float[] concat(float[] a, float[] b) {
+        float[] r = new float[a.length + b.length];
+        System.arraycopy(a, 0, r, 0, a.length);
+        System.arraycopy(b, 0, r, a.length, b.length);
+        return r;
+    }
+
+    // ---------------------------------------------------------------- pluma (como FreeHand)
+    // tocar = punto recto, arrastrar = curva, tocar el primer punto = cerrar, tocar el último = terminar.
+    private void penDown(float x, float y) {
+        if (!editable()) return;
+        if (pen == null) pen = new ArrayList<>();
+        penClosing = penFinishing = penNew = false;
+        float t = tol();
+        if (pen.size() >= 2) {
+            float[] f0 = pen.get(0), fl = pen.get(pen.size() - 1);
+            if (Math.hypot(x - f0[0], y - f0[1]) < t) { penClosing = true; return; }
+            if (Math.hypot(x - fl[0], y - fl[1]) < t) { penFinishing = true; return; }
+        }
+        pen.add(Render.corner(x, y));
+        penNew = true;
+    }
+
+    private void penMove(float x, float y) {
+        if (pen == null || pen.isEmpty()) return;
+        float[] nd = penClosing ? pen.get(0) : penNew ? pen.get(pen.size() - 1) : null;
+        if (nd == null || !dragged) return;
+        // arrastrar: manilla de salida hacia el dedo, la de entrada en espejo
+        nd[4] = x; nd[5] = y;
+        nd[2] = 2 * nd[0] - x; nd[3] = 2 * nd[1] - y;
+        if (penClosing) { nd[2] = x; nd[3] = y; nd[4] = 2 * nd[0] - x; nd[5] = 2 * nd[1] - y; }
+    }
+
+    private void penUp() {
+        if (pen == null) return;
+        if (penClosing) finishPen(true);
+        else if (penFinishing) finishPen(false);
+        penNew = penClosing = penFinishing = false;
+    }
+
+    private MDoc.Shape penShape(boolean closed) {
+        MDoc.Shape sh = new MDoc.Shape();
+        float[] n = new float[pen.size() * 6];
+        for (int i = 0; i < pen.size(); i++) System.arraycopy(pen.get(i), 0, n, i * 6, 6);
+        sh.n = n;
+        style(sh, closed);
+        if (!closed && sh.stroke == 0) sh.stroke = 0xFF000000;
+        return sh;
+    }
+
+    private void finishPen(boolean close) {
+        if (pen != null && pen.size() >= 2) {
+            MDoc.Shape sh = penShape(close && pen.size() >= 3);
+            pen = null;
+            submitAdd(sh);
+        } else pen = null;
+        invalidate();
+    }
+
+    // ---------------------------------------------------------------- subselección: mover nodos y manillas
+    private void subDown(float x, float y) {
+        MDoc.Key k = curKey();
+        if (k == null) return;
+        float t = tol();
+        subIdx = -1; subNode = -1;
+        for (int si : sel) {
+            if (si >= k.shapes.size()) continue;
+            MDoc.Shape sh = k.shapes.get(si);
+            if (sh.isObj()) continue;
+            for (int i = 0; i < sh.count(); i++) {
+                float nx = sh.n[i * 6], ny = sh.n[i * 6 + 1];
+                for (int part = 1; part <= 2; part++) { // primero las manillas (si están separadas del nodo)
+                    float hx = sh.n[i * 6 + part * 2], hy = sh.n[i * 6 + part * 2 + 1];
+                    if ((hx != nx || hy != ny) && Math.hypot(x - hx, y - hy) < t) { subStart(si, i, part, sh); return; }
+                }
+                if (Math.hypot(x - nx, y - ny) < t) { subStart(si, i, 0, sh); return; }
+            }
+        }
+        int i = Render.hitKey(k, x, y, tol(), Render.HIT_FILL | Render.HIT_STROKE);
+        ArrayList<Integer> l = new ArrayList<>();
+        if (i >= 0) l.add(i);
+        setSel(l);
+    }
+
+    private void subStart(int si, int node, int part, MDoc.Shape sh) {
+        if (!editable()) return;
+        subIdx = si; subNode = node; subPart = part;
+        subCopy = sh.copy();
+    }
+
+    private void subMove(float x, float y) {
+        if (subCopy == null || subNode < 0) return;
+        float[] n = subCopy.n;
+        int b = subNode * 6;
+        if (subPart == 0) {
+            float ddx = x - n[b], ddy = y - n[b + 1];
+            for (int j = 0; j < 6; j += 2) { n[b + j] += ddx; n[b + j + 1] += ddy; }
+        } else {
+            n[b + subPart * 2] = x; n[b + subPart * 2 + 1] = y;
+        }
+        subCopy.dirty();
+    }
+
+    private void subUp() {
+        if (subCopy != null && subNode >= 0 && dragged) one(subIdx, subCopy);
+        subCopy = null; subNode = -1;
+    }
+
+    // ---------------------------------------------------------------- transformación libre (todo el clave)
+    // Dentro del cuadro = mover; manillas de las esquinas = escalar; de los lados = escalar en un sentido;
+    // la manija redonda de arriba (⟳) o un poco por fuera de las esquinas = girar (se pega cada 15° al pasar
+    // cerca). Escala y giro son alrededor del centro.
+    private MDoc.Pose xfPose, xf0;
+    private int xfMode; // 1 mover, 2 girar, 3 escalar
+    private int xfHx, xfHy;
+    private float xfSx, xfSy, xfA0, xfVx, xfVy;
+    private final RectF lb = new RectF();
+
+    /** Rectángulo (en coordenadas propias) que ocupan las formas del clave. */
+    private boolean localBounds(MDoc.Key k, RectF out) {
+        out.setEmpty();
+        boolean any = false;
+        for (MDoc.Shape sh : k.shapes) {
+            if (!any) { out.set(Render.bounds(sh)); any = true; } else out.union(Render.bounds(sh));
+        }
+        return any;
+    }
+
+    private float[] corners(MDoc.Pose p, RectF b) {
+        float[] q = {b.left, b.top, b.centerX(), b.top, b.right, b.top, b.right, b.centerY(),
+                b.right, b.bottom, b.centerX(), b.bottom, b.left, b.bottom, b.left, b.centerY()};
+        Render.matrix(p, mtx).mapPoints(q);
+        return q;
+    }
+
+    private static final int[][] HANDLE = {{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}};
+
+    private static MDoc.Pose copyPose(MDoc.Pose a) {
+        MDoc.Pose p = new MDoc.Pose();
+        p.key = a.key; p.keyFrame = a.keyFrame; p.tweening = a.tweening;
+        p.tx = a.tx; p.ty = a.ty; p.sx = a.sx; p.sy = a.sy; p.rot = a.rot; p.alpha = a.alpha; p.px = a.px; p.py = a.py;
+        return p;
+    }
+
+    private void freeDown(float x, float y) {
+        sx = x; sy = y; dragged = false; xfMode = 0;
+        MDoc.Layer L = curLayer();
+        MDoc.Pose p = L == null ? null : MDoc.pose(L, host.st().frame);
+        if (p == null || !localBounds(p.key, lb)) { Ui.toast(getContext(), "No hay nada que transformar en este fotograma"); return; }
+        if (!editable()) return;
+        xf0 = copyPose(p);
+        // sin giro ni escala, el centro se puede cambiar sin mover nada: se usa el centro del dibujo
+        if (xf0.sx == 1 && xf0.sy == 1 && xf0.rot == 0) { xf0.px = lb.centerX(); xf0.py = lb.centerY(); }
+        float[] q = corners(xf0, lb);
+        float t = tol();
+        float[] rh = rotHandle(q, 1f / s);
+        if (Math.hypot(x - rh[0], y - rh[1]) < t * 1.6f) xfMode = 2; // la manija de giro
+        else for (int i = 0; i < 8; i++) {
+            if (Math.hypot(x - q[i * 2], y - q[i * 2 + 1]) < t) { xfMode = 3; xfHx = HANDLE[i][0]; xfHy = HANDLE[i][1]; break; }
+        }
+        Render.matrix(xf0, mtx).invert(inv);
+        float[] lp = local(x, y);
+        boolean inside = lb.contains(lp[0], lp[1]);
+        if (xfMode == 0 && !inside) {
+            for (int i = 0; i < 8; i += 2)
+                if (Math.hypot(x - q[i * 2], y - q[i * 2 + 1]) < t * 3.5f) { xfMode = 2; break; }
+        }
+        if (xfMode == 0 && inside) xfMode = 1;
+        if (xfMode == 0) return;
+        float cx0 = xf0.px + xf0.tx, cy0 = xf0.py + xf0.ty;
+        xfA0 = (float) Math.atan2(y - cy0, x - cx0);
+        float[] v = unrot(x - cx0, y - cy0, xf0.rot);
+        xfVx = v[0]; xfVy = v[1]; xfSx = xf0.sx; xfSy = xf0.sy;
+        xfPose = copyPose(xf0);
+    }
+
+    private static float[] unrot(float vx, float vy, float deg) {
+        double a = Math.toRadians(-deg);
+        float c = (float) Math.cos(a), s = (float) Math.sin(a);
+        return new float[]{vx * c - vy * s, vx * s + vy * c};
+    }
+
+    private void freeMove(float x, float y) {
+        if (xfPose == null) return;
+        if (Math.hypot((x - sx) * s, (y - sy) * s) > 4 * dp) dragged = true;
+        float cx0 = xf0.px + xf0.tx, cy0 = xf0.py + xf0.ty;
+        if (xfMode == 1) { xfPose.tx = xf0.tx + x - sx; xfPose.ty = xf0.ty + y - sy; }
+        else if (xfMode == 2) {
+            float a = (float) Math.atan2(y - cy0, x - cx0);
+            float r = xf0.rot + (float) Math.toDegrees(a - xfA0);
+            float near = Math.round(r / 15f) * 15f; // se pega a 0°, 15°, 30°, 45°, 90°… al pasar cerca
+            xfPose.rot = Math.abs(r - near) < 3f ? near : r;
+        } else if (xfMode == 3) {
+            float[] v = unrot(x - cx0, y - cy0, xf0.rot);
+            if (xfHx != 0 && Math.abs(xfVx) > 1e-3f) xfPose.sx = xfSx * v[0] / xfVx;
+            if (xfHy != 0 && Math.abs(xfVy) > 1e-3f) xfPose.sy = xfSy * v[1] / xfVy;
+            if (Math.abs(xfPose.sx) < 0.02f) xfPose.sx = Math.copySign(0.02f, xfPose.sx);
+            if (Math.abs(xfPose.sy) < 0.02f) xfPose.sy = Math.copySign(0.02f, xfPose.sy);
+        }
+    }
+
+    private void freeUp() {
+        MDoc.Pose p = xfPose;
+        xfPose = null;
+        int mode = xfMode;
+        xfMode = 0;
+        if (p == null || mode == 0 || !dragged) { invalidate(); return; }
+        JSONObject o = op("xf");
+        try {
+            o.put("x", (double) p.tx); o.put("y", (double) p.ty); o.put("sx", (double) p.sx); o.put("sy", (double) p.sy);
+            o.put("r", (double) p.rot); o.put("px", (double) p.px); o.put("py", (double) p.py);
+        } catch (JSONException ignored) { }
+        host.submit(o);
+    }
+
+    private void drawFreeBox(Canvas c, float hair) {
+        MDoc.Pose p = curPose();
+        if (p == null || !localBounds(p.key, lb)) return;
+        float[] q = corners(p, lb);
+        p(Paint.Style.STROKE, Ui.BLUE, 1.5f * hair);
+        android.graphics.Path box = new android.graphics.Path();
+        box.moveTo(q[0], q[1]); box.lineTo(q[4], q[5]); box.lineTo(q[8], q[9]); box.lineTo(q[12], q[13]); box.close();
+        c.drawPath(box, this.p);
+        float r = 4.5f * dp * hair;
+        for (int i = 0; i < 8; i++) {
+            p(Paint.Style.FILL, 0xFFFFFFFF, hair);
+            c.drawRect(q[i * 2] - r, q[i * 2 + 1] - r, q[i * 2] + r, q[i * 2 + 1] + r, this.p);
+            p(Paint.Style.STROKE, Ui.BLUE, 1.2f * hair);
+            c.drawRect(q[i * 2] - r, q[i * 2 + 1] - r, q[i * 2] + r, q[i * 2 + 1] + r, this.p);
+        }
+        // manija de giro: un palito desde el lado de arriba y un círculo con la flecha
+        float[] rh = rotHandle(q, hair);
+        p(Paint.Style.STROKE, Ui.BLUE, 1.5f * hair);
+        c.drawLine(q[2], q[3], rh[0], rh[1], this.p);
+        float rr = 9 * dp * hair;
+        p(Paint.Style.FILL, xfMode == 2 && xfPose != null ? Ui.BLUE : 0xFFFFFFFF, hair);
+        c.drawCircle(rh[0], rh[1], rr, this.p);
+        p(Paint.Style.STROKE, Ui.BLUE, 1.5f * hair);
+        c.drawCircle(rh[0], rh[1], rr, this.p);
+        p(Paint.Style.STROKE, xfMode == 2 && xfPose != null ? 0xFFFFFFFF : Ui.BLUE, 1.6f * hair);
+        RectF arc = new RectF(rh[0] - rr * 0.55f, rh[1] - rr * 0.55f, rh[0] + rr * 0.55f, rh[1] + rr * 0.55f);
+        c.drawArc(arc, -60, 270, false, this.p);
+        float ax = (float) (rh[0] + rr * 0.55f * Math.cos(Math.toRadians(-60))), ay = (float) (rh[1] + rr * 0.55f * Math.sin(Math.toRadians(-60)));
+        c.drawLine(ax, ay, ax - rr * 0.35f, ay - rr * 0.05f, this.p);
+        c.drawLine(ax, ay, ax + rr * 0.05f, ay + rr * 0.38f, this.p);
+        if (xfMode == 2 && xfPose != null) { // cuántos grados
+            p(Paint.Style.FILL, Ui.INK, hair);
+            this.p.setTextSize(13 * dp * hair);
+            String deg = Math.round(((p.rot % 360) + 360) % 360) + "°";
+            c.drawText(deg, rh[0] + rr * 1.4f, rh[1] + rr * 0.4f, this.p);
+        }
+        // centro de giro
+        float cx0 = p.px + p.tx, cy0 = p.py + p.ty;
+        if (p.sx == 1 && p.sy == 1 && p.rot == 0) { cx0 = lb.centerX() + p.tx; cy0 = lb.centerY() + p.ty; }
+        p(Paint.Style.FILL, 0xFFFFFFFF, hair);
+        c.drawCircle(cx0, cy0, r, this.p);
+        p(Paint.Style.STROKE, Ui.INK, 1.2f * hair);
+        c.drawCircle(cx0, cy0, r, this.p);
+    }
+
+    /** Dónde va la manija de giro: 30 dp hacia afuera desde el medio del lado de arriba (sigue el giro). */
+    private float[] rotHandle(float[] q, float hair) {
+        float mx = (q[0] + q[8]) / 2, my = (q[1] + q[9]) / 2; // centro del cuadro
+        float dx = q[2] - mx, dy = q[3] - my;
+        float len = (float) Math.hypot(dx, dy);
+        if (len < 1e-3f) { dx = 0; dy = -1; len = 1; }
+        float d = 30 * dp * hair;
+        return new float[]{q[2] + dx / len * d, q[3] + dy / len * d};
+    }
+
+    private void p(Paint.Style st, int color, float w) { p.setStyle(st); p.setColor(color); p.setStrokeWidth(w); }
+
+    // ================================================================ DUAL Vector: mouse, lápiz y teclado
+    private boolean panDrag;
+    private int savedTool = -1;
+    private float hoverX = Float.NaN, hoverY = Float.NaN; // puntero sobre la mesa (pantalla)
+
+    /**
+     * Mouse y lápiz: clic derecho = menú de contexto; botón del medio, botón del lápiz o barra espaciadora =
+     * mover la vista; la goma del lápiz (punta de atrás) borra mientras toca. Devuelve true si ya se atendió.
+     */
+    private boolean pointerGesture(MotionEvent e, int a, float x, float y) {
+        int bs = e.getButtonState();
+        if (a == MotionEvent.ACTION_DOWN) {
+            panDrag = false;
+            boolean mouse = e.isFromSource(InputDevice.SOURCE_MOUSE);
+            if (mouse && (bs & MotionEvent.BUTTON_SECONDARY) != 0) {
+                gesture = false;
+                host.context(x, y);
+                return true;
+            }
+            if ((bs & (MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0 || host.spaceHeld()) {
+                panDrag = true;
+                lsx = x; lsy = y;
+                return true;
+            }
+            if (e.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER && host.st().tool != State.ERASER) {
+                savedTool = host.st().tool;
+                host.st().tool = State.ERASER;
+            }
+        }
+        if (panDrag) {
+            if (a == MotionEvent.ACTION_MOVE) { tx += x - lsx; ty += y - lsy; lsx = x; lsy = y; invalidate(); }
+            else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) panDrag = false;
+            return true;
+        }
+        return false;
+    }
+
+    /** Rueda del mouse: acerca o aleja donde está el puntero; con Mayús (o rueda lateral) mueve la vista. */
+    @Override public boolean onGenericMotionEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+            float v = e.getAxisValue(MotionEvent.AXIS_VSCROLL), h = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+            boolean shift = (e.getMetaState() & android.view.KeyEvent.META_SHIFT_ON) != 0;
+            if (shift) { tx += v * 60 * dp; ty += h * 60 * dp; }
+            else if (h != 0 && v == 0) tx += h * 60 * dp;
+            else zoomAt(e.getX(), e.getY(), (float) Math.pow(1.15, v));
+            invalidate();
+            return true;
+        }
+        return super.onGenericMotionEvent(e);
+    }
+
+    @Override public boolean onHoverEvent(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_HOVER_EXIT) { hoverX = hoverY = Float.NaN; invalidate(); return true; }
+        hoverX = e.getX(); hoverY = e.getY();
+        host.hover(dx(hoverX), dy(hoverY));
+        if (host.rulers() || host.grid() > 0) invalidate();
+        return true;
+    }
+
+    /** El puntero del mouse cambia según la herramienta: cruz para dibujar, mano para mover la vista. */
+    @Override public PointerIcon onResolvePointerIcon(MotionEvent e, int index) {
+        int t = host.st().tool, type;
+        if (host.spaceHeld() || t == State.HAND) type = panDrag ? PointerIcon.TYPE_GRABBING : PointerIcon.TYPE_GRAB;
+        else if (t == State.SEL || t == State.SUB || t == State.FREE) type = PointerIcon.TYPE_ARROW;
+        else if (t == State.DROPPER || t == State.BUCKET || t == State.INK) type = PointerIcon.TYPE_HAND;
+        else type = PointerIcon.TYPE_CROSSHAIR;
+        return PointerIcon.getSystemIcon(getContext(), type);
+    }
+
+    /** Zoom alrededor de un punto de la pantalla. */
+    public void zoomAt(float px, float py, float k) {
+        float docX = dx(px), docY = dy(py);
+        s = Math.max(0.05f, Math.min(30f, s * k));
+        tx = px - docX * s;
+        ty = py - docY * s;
+        invalidate();
+    }
+
+    public void zoomBy(float k) { zoomAt(getWidth() / 2f, getHeight() / 2f, k); }
+
+    /** 100 %: un px del documento = un px de la pantalla, centrado. */
+    public void actualSize() {
+        MDoc d = host.doc();
+        s = 1;
+        tx = (getWidth() - d.w) / 2f;
+        ty = (getHeight() - d.h) / 2f;
+        invalidate();
+    }
+
+    public void pan(float dxp, float dyp) { tx += dxp; ty += dyp; invalidate(); }
+
+    /** Pega el punto a la cuadrícula (solo herramientas que crean puntos: pluma, línea, rectángulo, óvalo, nodos). */
+    private float[] snapped(float[] q) {
+        int g = host.grid();
+        int t = host.st().tool;
+        if (!host.snap() || g <= 0 || host.st().inSymbol()) return q;
+        if (t != State.PEN && t != State.LINE && t != State.RECT && t != State.OVAL && t != State.SUB) return q;
+        q[0] = Math.round(q[0] / g) * g;
+        q[1] = Math.round(q[1] / g) * g;
+        return q;
+    }
+
+    /** Cuadrícula, reglas y la cruz del puntero (en pantalla, sobre el dibujo). */
+    private void drawGuides(Canvas c) {
+        MDoc d = host.doc();
+        int g = host.grid();
+        if (g > 0 && g * s >= 4) {
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(1);
+            p.setPathEffect(null);
+            int major = 5;
+            for (int i = 0; i * g <= d.w; i++) {
+                p.setColor(i % major == 0 ? 0x402F7BE0 : 0x1E2F7BE0);
+                float X = tx + i * g * s;
+                c.drawLine(X, ty, X, ty + d.h * s, p);
+            }
+            for (int i = 0; i * g <= d.h; i++) {
+                p.setColor(i % major == 0 ? 0x402F7BE0 : 0x1E2F7BE0);
+                float Y = ty + i * g * s;
+                c.drawLine(tx, Y, tx + d.w * s, Y, p);
+            }
+        }
+        if (!host.rulers()) return;
+        float R = 18 * dp;
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(0xF2F4F4F4);
+        c.drawRect(0, 0, getWidth(), R, p);
+        c.drawRect(0, 0, R, getHeight(), p);
+        p.setColor(0x55263238);
+        c.drawRect(0, R - 1, getWidth(), R, p);
+        c.drawRect(R - 1, 0, R, getHeight(), p);
+        // paso de las marcas: un número "redondo" que deje al menos ~60 dp entre rótulos
+        float[] steps = {1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000};
+        float step = steps[steps.length - 1];
+        for (float st : steps) if (st * s >= 60 * dp) { step = st; break; }
+        textP.setTextSize(9 * dp);
+        textP.setColor(Ui.INK);
+        textP.setFakeBoldText(false);
+        p.setColor(0x99263238);
+        p.setStrokeWidth(1);
+        float startX = (float) Math.floor(dx(R) / step) * step;
+        for (float v = startX; tx + v * s < getWidth(); v += step / 5) {
+            float X = tx + v * s;
+            if (X < R) continue;
+            boolean big = Math.abs(v / step - Math.round(v / step)) < 1e-3;
+            c.drawLine(X, big ? R * 0.35f : R * 0.7f, X, R, p);
+            if (big) c.drawText(String.valueOf(Math.round(v)), X + 2 * dp, 9 * dp, textP);
+        }
+        float startY = (float) Math.floor(dy(R) / step) * step;
+        for (float v = startY; ty + v * s < getHeight(); v += step / 5) {
+            float Y = ty + v * s;
+            if (Y < R) continue;
+            boolean big = Math.abs(v / step - Math.round(v / step)) < 1e-3;
+            c.drawLine(big ? R * 0.35f : R * 0.7f, Y, R, Y, p);
+            if (big) {
+                c.save();
+                c.rotate(-90, 9 * dp, Y - 2 * dp);
+                c.drawText(String.valueOf(Math.round(v)), 9 * dp, Y - 2 * dp, textP);
+                c.restore();
+            }
+        }
+        if (!Float.isNaN(hoverX)) { // dónde está el puntero, marcado en las dos reglas
+            p.setColor(Ui.RED);
+            p.setStrokeWidth(1.5f * dp);
+            c.drawLine(hoverX, 0, hoverX, R, p);
+            c.drawLine(0, hoverY, R, hoverY, p);
+        }
+        textP.setTextSize(13 * dp);
+        textP.setFakeBoldText(true);
+    }
+
+    // ================================================================ DUAL Vector: órdenes sobre lo elegido
+    /** Elegir todo lo de la capa actual (Ctrl+A). */
+    public void selectAll() {
+        MDoc.Key k = curKey();
+        if (k == null) return;
+        ArrayList<Integer> all = new ArrayList<>();
+        for (int i = 0; i < k.shapes.size(); i++) all.add(i);
+        if (host.st().tool != State.SEL && host.st().tool != State.SUB) host.st().tool = State.SEL;
+        setSel(all);
+        invalidate();
+    }
+
+    /** Rectángulo de la figura sin el grosor del trazo (como lo muestra el inspector). */
+    private static RectF geo(MDoc.Shape sh) {
+        if (sh.isObj()) return new RectF(Render.bounds(sh));
+        RectF r = new RectF();
+        Render.path(sh).computeBounds(r, true);
+        return r;
+    }
+
+    /** Lo que ocupa lo elegido (coordenadas de la capa); false si no hay nada elegido. */
+    public boolean selectionBounds(RectF out) {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null || sel.isEmpty()) return false;
+        boolean first = true;
+        for (int i : sel) {
+            if (i >= k.shapes.size()) continue;
+            RectF r = geo(k.shapes.get(i));
+            if (first) { out.set(r); first = false; } else out.union(r);
+        }
+        return !first;
+    }
+
+    /** La primera figura elegida (para mostrar su trazo, relleno y grosor), o null. */
+    public MDoc.Shape firstSelected() {
+        validateSel();
+        MDoc.Key k = curKey();
+        return k == null || sel.isEmpty() || sel.get(0) >= k.shapes.size() ? null : k.shapes.get(sel.get(0));
+    }
+
+    /** Aplica una transformación a cada figura elegida (un solo paso de deshacer). */
+    public void transformSelection(Matrix m) {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null || sel.isEmpty()) { Ui.toast(getContext(), "Elige algo con la flecha"); return; }
+        if (!editable()) return;
+        ArrayList<Integer> idx = new ArrayList<>();
+        ArrayList<MDoc.Shape> ss = new ArrayList<>();
+        for (int i : sel) {
+            if (i >= k.shapes.size()) continue;
+            MDoc.Shape sh = k.shapes.get(i).copy();
+            if (sh.isInst()) { // un símbolo solo se mueve (su tamaño y giro van en la pose de la capa)
+                float[] q = {sh.n[0], sh.n[1]};
+                m.mapPoints(q);
+                sh.n[0] = q[0]; sh.n[1] = q[1];
+            } else if (sh.isImg()) { // la imagen queda derecha: se escala y se mueve su rectángulo
+                RectF r = Render.imgRect(sh, new RectF());
+                m.mapRect(r);
+                sh.n[0] = r.left; sh.n[1] = r.top; sh.n[2] = r.right; sh.n[3] = r.bottom;
+            } else m.mapPoints(sh.n);
+            sh.dirty();
+            idx.add(i); ss.add(sh);
+        }
+        submitSet(idx, ss);
+        invalidate();
+    }
+
+    /** Inspector: pone lo elegido en x, y con ancho w y alto h (NaN = no cambiar ese valor). */
+    public void setSelectionBox(float x, float y, float w, float h) {
+        RectF b = new RectF();
+        if (!selectionBounds(b)) { Ui.toast(getContext(), "Elige algo con la flecha"); return; }
+        float nw = Float.isNaN(w) ? b.width() : Math.max(0.5f, w), nh = Float.isNaN(h) ? b.height() : Math.max(0.5f, h);
+        float nx = Float.isNaN(x) ? b.left : x, ny = Float.isNaN(y) ? b.top : y;
+        Matrix m = new Matrix();
+        m.setTranslate(-b.left, -b.top);
+        m.postScale(b.width() < 0.01f ? 1 : nw / b.width(), b.height() < 0.01f ? 1 : nh / b.height());
+        m.postTranslate(nx, ny);
+        transformSelection(m);
+    }
+
+    /** Girar (grados) o voltear lo elegido alrededor de su centro. */
+    public void rotateSelection(float deg) {
+        RectF b = new RectF();
+        if (!selectionBounds(b)) { Ui.toast(getContext(), "Elige algo con la flecha"); return; }
+        Matrix m = new Matrix();
+        m.setRotate(deg, b.centerX(), b.centerY());
+        transformSelection(m);
+    }
+
+    public void flipSelection(boolean horizontal) {
+        RectF b = new RectF();
+        if (!selectionBounds(b)) { Ui.toast(getContext(), "Elige algo con la flecha"); return; }
+        Matrix m = new Matrix();
+        m.setScale(horizontal ? -1 : 1, horizontal ? 1 : -1, b.centerX(), b.centerY());
+        transformSelection(m);
+    }
+
+    public void nudge(float ddx, float ddy) {
+        Matrix m = new Matrix();
+        m.setTranslate(ddx, ddy);
+        transformSelection(m);
+    }
+
+    /**
+     * Alinear: 0 izquierda, 1 centro horizontal, 2 derecha, 3 arriba, 4 centro vertical, 5 abajo,
+     * 6 repartir a lo ancho, 7 repartir a lo alto. Con una sola cosa elegida se alinea a la página.
+     */
+    public void align(int mode) {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null || sel.isEmpty()) { Ui.toast(getContext(), "Elige algo con la flecha"); return; }
+        if (!editable()) return;
+        RectF ref = new RectF();
+        if (sel.size() == 1) ref.set(0, 0, host.doc().w, host.doc().h); else selectionBounds(ref);
+        ArrayList<Integer> idx = new ArrayList<>(sel);
+        java.util.HashMap<Integer, float[]> move = new java.util.HashMap<>();
+        if (mode >= 6) {
+            if (idx.size() < 3) { Ui.toast(getContext(), "Para repartir elige 3 o más cosas"); return; }
+            final boolean hz = mode == 6;
+            java.util.Collections.sort(idx, (p1, p2) -> {
+                RectF a1 = geo(k.shapes.get(p1)), a2 = geo(k.shapes.get(p2));
+                return Float.compare(hz ? a1.centerX() : a1.centerY(), hz ? a2.centerX() : a2.centerY());
+            });
+            RectF f0 = geo(k.shapes.get(idx.get(0))), fl = geo(k.shapes.get(idx.get(idx.size() - 1)));
+            float c0 = hz ? f0.centerX() : f0.centerY(), c1 = hz ? fl.centerX() : fl.centerY();
+            for (int j = 1; j < idx.size() - 1; j++) {
+                RectF r = geo(k.shapes.get(idx.get(j)));
+                float want = c0 + (c1 - c0) * j / (idx.size() - 1);
+                move.put(idx.get(j), hz ? new float[]{want - r.centerX(), 0} : new float[]{0, want - r.centerY()});
+            }
+        } else for (int i : idx) {
+            RectF r = geo(k.shapes.get(i));
+            float mx = 0, my = 0;
+            switch (mode) {
+                case 0: mx = ref.left - r.left; break;
+                case 1: mx = ref.centerX() - r.centerX(); break;
+                case 2: mx = ref.right - r.right; break;
+                case 3: my = ref.top - r.top; break;
+                case 4: my = ref.centerY() - r.centerY(); break;
+                default: my = ref.bottom - r.bottom; break;
+            }
+            move.put(i, new float[]{mx, my});
+        }
+        ArrayList<Integer> is = new ArrayList<>();
+        ArrayList<MDoc.Shape> ss = new ArrayList<>();
+        for (java.util.Map.Entry<Integer, float[]> en : move.entrySet()) {
+            float[] v = en.getValue();
+            if (v[0] == 0 && v[1] == 0) continue;
+            MDoc.Shape sh = k.shapes.get(en.getKey()).copy();
+            sh.translate(v[0], v[1]);
+            is.add(en.getKey()); ss.add(sh);
+        }
+        submitSet(is, ss);
+        invalidate();
+    }
+
+    // ---------------------------------------------------------------- portapapeles (entre documentos)
+    private static final ArrayList<MDoc.Shape> clip = new ArrayList<>();
+    private static int pasteN;
+
+    public boolean copySelection() {
+        validateSel();
+        MDoc.Key k = curKey();
+        if (k == null || sel.isEmpty()) { Ui.toast(getContext(), "Elige algo con la flecha"); return false; }
+        clip.clear();
+        ArrayList<Integer> o = new ArrayList<>(sel);
+        java.util.Collections.sort(o); // se pegan en el mismo orden de apilado
+        for (int i : o) if (i < k.shapes.size()) clip.add(k.shapes.get(i).copy());
+        pasteN = 0;
+        return true;
+    }
+
+    public void cutSelection() { if (copySelection()) deleteSelection(); }
+
+    public void paste(boolean inPlace) {
+        if (clip.isEmpty()) { Ui.toast(getContext(), "No hay nada copiado"); return; }
+        if (!editable()) return;
+        float off = inPlace ? 0 : 10 * (++pasteN);
+        int before = curKey() == null ? 0 : curKey().shapes.size();
+        for (MDoc.Shape sh : clip) { MDoc.Shape c2 = sh.copy(); c2.translate(off, off); submitAdd(c2); }
+        MDoc.Key k = curKey();
+        if (k == null) return;
+        ArrayList<Integer> ns = new ArrayList<>();
+        for (int i = before; i < k.shapes.size(); i++) ns.add(i);
+        if (host.st().tool != State.SEL) host.st().tool = State.SEL;
+        setSel(ns);
+        invalidate();
+    }
+
+    public void duplicate() { if (copySelection()) paste(false); }
+
+    // ---------------------------------------------------------------- operaciones de trazados
+    /**
+     * Unir (0), Intersecar (1), Perforar (2: la de más arriba recorta a las de abajo) o Dividir (3: cada una queda
+     * partida por las otras). Solo figuras (no símbolos ni imágenes). Un solo paso de deshacer (orden replace).
+     */
+    public void pathOp(int mode) {
+        validateSel();
+        MDoc.Key k = curKey();
+        ArrayList<Integer> idx = new ArrayList<>();
+        if (k != null) for (int i : sel) if (i < k.shapes.size() && !k.shapes.get(i).isObj()) idx.add(i);
+        if (idx.size() < 2) { Ui.toast(getContext(), "Elige dos o más figuras (no símbolos ni imágenes)"); return; }
+        if (!editable()) return;
+        java.util.Collections.sort(idx); // de abajo hacia arriba
+        JSONArray rep = new JSONArray();
+        try {
+            if (mode == 0 || mode == 1) {
+                Path acc = new Path(Render.path(k.shapes.get(idx.get(0))));
+                for (int j = 1; j < idx.size(); j++)
+                    acc.op(Render.path(k.shapes.get(idx.get(j))), mode == 0 ? Path.Op.UNION : Path.Op.INTERSECT);
+                MDoc.Shape res = fromPath(acc, k.shapes.get(idx.get(0)));
+                rep.put(new JSONObject().put("i", idx.get(0)).put("ss", res == null ? new JSONArray() : new JSONArray().put(res.toJson())));
+                for (int j = 1; j < idx.size(); j++) rep.put(new JSONObject().put("i", idx.get(j)).put("ss", new JSONArray()));
+            } else if (mode == 2) {
+                int top = idx.get(idx.size() - 1);
+                Path cutter = Render.path(k.shapes.get(top));
+                for (int j = 0; j < idx.size() - 1; j++) {
+                    Path pth = new Path(Render.path(k.shapes.get(idx.get(j))));
+                    pth.op(cutter, Path.Op.DIFFERENCE);
+                    MDoc.Shape res = fromPath(pth, k.shapes.get(idx.get(j)));
+                    rep.put(new JSONObject().put("i", idx.get(j)).put("ss", res == null ? new JSONArray() : new JSONArray().put(res.toJson())));
+                }
+                rep.put(new JSONObject().put("i", top).put("ss", new JSONArray()));
+            } else {
+                for (int j = 0; j < idx.size(); j++) {
+                    MDoc.Shape base = k.shapes.get(idx.get(j));
+                    // lo que solo es de esta figura, y lo que comparte con cada una de las de arriba
+                    Path only = new Path(Render.path(base));
+                    JSONArray out = new JSONArray();
+                    for (int q = 0; q < idx.size(); q++) if (q != j) only.op(Render.path(k.shapes.get(idx.get(q))), Path.Op.DIFFERENCE);
+                    MDoc.Shape r0 = fromPath(only, base);
+                    if (r0 != null) out.put(r0.toJson());
+                    for (int q = j + 1; q < idx.size(); q++) {
+                        Path both = new Path(Render.path(base));
+                        both.op(Render.path(k.shapes.get(idx.get(q))), Path.Op.INTERSECT);
+                        for (int z = 0; z < idx.size(); z++) if (z != j && z != q) both.op(Render.path(k.shapes.get(idx.get(z))), Path.Op.DIFFERENCE);
+                        MDoc.Shape r1 = fromPath(both, k.shapes.get(idx.get(q)));
+                        if (r1 != null) out.put(r1.toJson());
+                    }
+                    rep.put(new JSONObject().put("i", idx.get(j)).put("ss", out));
+                }
+            }
+        } catch (JSONException e) { return; }
+        JSONObject o = op("replace");
+        try { o.put("rep", rep); } catch (JSONException ignored) { }
+        sel.clear();
+        host.submit(o);
+        notifySel();
+        invalidate();
+    }
+
+    /**
+     * Un Path de Android → figura del documento: cada contorno se recorre en puntos, se simplifica y vuelve a
+     * curvas Bézier (esquinas donde el trazo dobla fuerte). Varios contornos = relleno con huecos (Shape.sub).
+     */
+    static MDoc.Shape fromPath(Path path, MDoc.Shape style) {
+        float[] a = path.approximate(0.25f);
+        ArrayList<ArrayList<float[]>> cs = new ArrayList<>();
+        ArrayList<float[]> cur = null;
+        for (int i = 0; i + 2 < a.length; i += 3) {
+            boolean jump = i == 0 || a[i] == a[i - 3];
+            if (jump) { cur = new ArrayList<>(); cs.add(cur); }
+            float[] pt2 = {a[i + 1], a[i + 2]};
+            if (!cur.isEmpty()) { float[] lp = cur.get(cur.size() - 1); if (Math.abs(lp[0] - pt2[0]) < 0.01f && Math.abs(lp[1] - pt2[1]) < 0.01f) continue; }
+            cur.add(pt2);
+        }
+        ArrayList<float[]> nodes = new ArrayList<>();
+        ArrayList<Integer> starts = new ArrayList<>();
+        for (ArrayList<float[]> c : cs) {
+            if (c.size() < 3) continue;
+            float[] f0 = c.get(0), fl = c.get(c.size() - 1);
+            if (Math.hypot(f0[0] - fl[0], f0[1] - fl[1]) < 0.05) c.remove(c.size() - 1);
+            if (c.size() < 3) continue;
+            float[] nn = curve(c);
+            if (nn.length < 18) continue;
+            starts.add(nodes.size());
+            for (int i = 0; i < nn.length; i += 6) nodes.add(java.util.Arrays.copyOfRange(nn, i, i + 6));
+        }
+        if (nodes.size() < 3) return null;
+        MDoc.Shape sh = style.copy();
+        sh.n = new float[nodes.size() * 6];
+        for (int i = 0; i < nodes.size(); i++) System.arraycopy(nodes.get(i), 0, sh.n, i * 6, 6);
+        sh.closed = true;
+        sh.brush = false;
+        if (sh.fill == 0) sh.fill = sh.stroke != 0 ? sh.stroke : 0xFF000000; // un trazo suelto pasa a ser relleno
+        if (starts.size() > 1) {
+            sh.sub = new int[starts.size() - 1];
+            for (int i = 1; i < starts.size(); i++) sh.sub[i - 1] = starts.get(i);
+        } else sh.sub = null;
+        sh.dirty();
+        return sh;
+    }
+
+    /** Contorno cerrado de puntos → nodos: se quitan los sobrantes (RDP) y donde no hay esquina va una curva suave. */
+    private static float[] curve(ArrayList<float[]> c) {
+        ArrayList<float[]> ring = new ArrayList<>(c);
+        ring.add(c.get(0));
+        int n = ring.size();
+        boolean[] keep = new boolean[n];
+        keep[0] = keep[n - 1] = true;
+        rdpKeep(ring, 0, n - 1, 0.35f, keep);
+        ArrayList<float[]> q = new ArrayList<>();
+        for (int i = 0; i < n - 1; i++) if (keep[i]) q.add(ring.get(i));
+        int m = q.size();
+        float[] out = new float[m * 6];
+        for (int i = 0; i < m; i++) {
+            float[] P = q.get(i), A = q.get((i - 1 + m) % m), B = q.get((i + 1) % m);
+            double a1 = Math.atan2(P[1] - A[1], P[0] - A[0]), a2 = Math.atan2(B[1] - P[1], B[0] - P[0]);
+            double turn = Math.abs(Math.atan2(Math.sin(a2 - a1), Math.cos(a2 - a1)));
+            float tx2 = 0, ty2 = 0;
+            if (turn < Math.toRadians(28)) { tx2 = (B[0] - A[0]) / 6f; ty2 = (B[1] - A[1]) / 6f; }
+            out[i * 6] = P[0]; out[i * 6 + 1] = P[1];
+            out[i * 6 + 2] = P[0] - tx2; out[i * 6 + 3] = P[1] - ty2;
+            out[i * 6 + 4] = P[0] + tx2; out[i * 6 + 5] = P[1] + ty2;
+        }
+        return out;
+    }
+
+    private static void rdpKeep(ArrayList<float[]> p, int a, int b, float eps, boolean[] keep) {
+        if (b <= a + 1) return;
+        float[] A = p.get(a), B = p.get(b);
+        float ddx = B[0] - A[0], ddy = B[1] - A[1];
+        float len = (float) Math.hypot(ddx, ddy);
+        float best = -1; int bi = -1;
+        for (int i = a + 1; i < b; i++) {
+            float[] P = p.get(i);
+            float d = len < 1e-3f ? (float) Math.hypot(P[0] - A[0], P[1] - A[1])
+                    : Math.abs(ddy * P[0] - ddx * P[1] + B[0] * A[1] - B[1] * A[0]) / len;
+            if (d > best) { best = d; bi = i; }
+        }
+        if (best > eps) { keep[bi] = true; rdpKeep(p, a, bi, eps, keep); rdpKeep(p, bi, b, eps, keep); }
+    }
+}
