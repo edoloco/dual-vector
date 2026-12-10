@@ -1,7 +1,16 @@
 # DUAL Vector
 
-App de **dibujo vectorial** (ilustración) para Android, hermana de DUAL Draw y DUAL Motion. Funciona en un
-teléfono o una tableta, con los dedos, con **mouse** o con **lápiz / tableta de dibujo**.
+App de **dibujo vectorial** (ilustración) para Android, hermana de DUAL Draw y DUAL Motion. Funciona en **dos
+teléfonos que trabajan como uno** (como DUAL Motion) o en **una sola pantalla** (teléfono o tableta), con los
+dedos, con **mouse** o con **lápiz / tableta de dibujo**.
+
+Al abrirla se elige el modo (y se cambia en ☰ › Cambiar modo):
+
+- **Principal**: herramientas, colores, inspector, alinear, trazados, capas y la página en chico.
+- **Extendido**: la mesa de dibujo a pantalla completa.
+- **Una sola pantalla**: todo junto.
+
+Con dos teléfonos, los dos deben estar en el mismo WiFi (o uno compartiendo internet al otro).
 
 **Descarga:** el último `DualVector.apk` en [Releases](https://github.com/edoloco/dual-vector/releases).
 

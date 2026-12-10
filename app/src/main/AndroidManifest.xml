@@ -4,6 +4,17 @@
     <!-- buscar e instalar sus propias actualizaciones (Releases de GitHub) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- dos teléfonos: conexión por el WiFi local, viva en segundo plano (como en DUAL Motion) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- "mostrar sobre otras apps": deja traer la mesa al frente cuando el principal la pide -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- mouse, teclado y lápiz son opcionales: funciona igual solo con los dedos -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -30,8 +41,24 @@
             </intent-filter>
         </activity>
 
+        <!-- ChronOS la reconoce como app de dos pantallas: al abrirla en el principal, abre también el extendido -->
+        <meta-data android:name="chronos.dual" android:value="true" />
+
+        <service
+            android:name=".LinkService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
         <receiver
             android:name=".Updater$InstallReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".LinkService$Boot"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
